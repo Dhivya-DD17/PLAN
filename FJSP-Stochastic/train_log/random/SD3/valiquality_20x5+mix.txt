@@ -1,0 +1,1 @@
+[np.float32(1473.3301), np.float32(1475.9175), np.float32(1482.145), np.float32(1453.8651), np.float32(1465.785), np.float32(1446.6702), np.float32(1464.2902), np.float32(1439.7649), np.float32(1471.01), np.float32(1488.7054), np.float32(1468.3201)]

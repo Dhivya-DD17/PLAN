@@ -1,0 +1,354 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from common_utils import nonzero_averaging
+from model.attention_layer import *
+from model.scenario_processing_module_layers import (
+    ScenarioProcessingModuleWithoutAggregation,
+)
+from model.sub_layers import *
+
+
+# PLAN
+class LearnedParallelLiquidNN(nn.Module):
+    def __init__(self, input_dim, hidden_dim, num_heads=4):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        
+        # Liquid components
+        self.U = nn.Linear(input_dim, hidden_dim)
+        self.W = nn.Linear(hidden_dim, hidden_dim)
+        self.tau = nn.Parameter(torch.ones(hidden_dim))
+        self.dt = 1.0      
+
+        # Attention for parallel processing
+        self.attention = nn.MultiheadAttention(
+            hidden_dim, num_heads, batch_first=True, dropout=0.1
+        )
+        
+        # State update network
+        self.state_net = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+        
+    def forward(self, x):
+        """
+        Input → Encode → Look across time → Combine → Refine
+        x: [B, T, D] #Batch size, timesteps, input dimension
+        Returns: [B, T, H]
+        """
+        B, T, _ = x.shape
+        
+        # Compute input contributions in parallel
+        Ux = self.U(x)  # [B, T, D] -> [B, T, H] 
+        # attention to capture temporal dependencies
+        attn_out, _ = self.attention(Ux, Ux, Ux)  # [B, T, H] (Query=key=value)
+
+        # Combine current input with attention context
+        combined = torch.cat([Ux, attn_out], dim=-1)  # [B, T, 2H]
+        estimated_h = self.state_net(combined)  # [B, T, H]
+        
+        # Apply liquid dynamics in parallel
+        # LNN approximation part
+        Wh = self.W(estimated_h)  # [B, T, H]
+        dhdt = torch.tanh(Wh + Ux)
+        h = estimated_h + self.dt * (dhdt - estimated_h) / (self.tau.view(1, 1, -1) + 1e-6)
+
+        return h
+
+
+    
+class AttnLiquidFE(nn.Module):
+    """
+    Main class with configurable parallel mode
+    """
+    def __init__(self, config):
+        super(AttnLiquidFE, self).__init__()
+        
+        self.fea_j_input_dim = (
+            config.fea_j_input_dim
+            if not config.SAA_attention
+            else config.fea_j_input_dim + config.SAA_attention_dim
+        )
+
+        self.fea_m_input_dim = (
+            config.fea_m_input_dim
+            if not config.SAA_attention
+            else config.fea_m_input_dim + config.SAA_attention_dim
+        )
+        self.output_dim = config.layer_fea_output_dim[-1]
+
+        self.job_liquid = LearnedParallelLiquidNN(
+                self.fea_j_input_dim, self.output_dim, num_heads=4
+            )
+        self.mch_liquid = LearnedParallelLiquidNN(
+                self.fea_m_input_dim, self.output_dim, num_heads=4
+            )
+        
+    def forward(self, fea_j, op_mask, candidate, fea_m, mch_mask, comp_idx):
+        """
+        Maintains same interface as original DualAttentionNetwork
+        """
+        # Context injection (helps performance)
+        job_context = fea_j.mean(dim=1, keepdim=True)
+        mch_context = fea_m.mean(dim=1, keepdim=True)
+        
+        fea_j = fea_j + job_context
+        fea_m = fea_m + mch_context
+        
+        # Process with chosen liquid network
+        fea_j_out = self.job_liquid(fea_j)
+        fea_m_out = self.mch_liquid(fea_m)
+        
+        # Global pooling (using nonzero_averaging from original)
+        fea_j_global = nonzero_averaging(fea_j_out)
+        fea_m_global = nonzero_averaging(fea_m_out)
+        
+        return fea_j_out, fea_m_out, fea_j_global, fea_m_global
+    
+
+class AttL(nn.Module):
+    def __init__(self, config):
+        super(AttL, self).__init__()
+
+        device = torch.device(config.device)
+
+        self.pair_input_dim = 8
+        self.embedding_output_dim = config.layer_fea_output_dim[-1]
+
+        #  Replaced Dual Attention with Liquid NN
+        self.feature_exact = AttnLiquidFE(config).to(device)
+
+        self.actor = Actor(
+            config.num_mlp_layers_actor,
+            4 * self.embedding_output_dim + self.pair_input_dim,
+            config.hidden_dim_actor,
+            1
+        ).to(device)
+
+        self.critic = Critic(
+            config.num_mlp_layers_critic,
+            2 * self.embedding_output_dim,
+            config.hidden_dim_critic,
+            1
+        ).to(device)
+
+    def forward(self, fea_j, op_mask, candidate, fea_m, mch_mask,
+                comp_idx, dynamic_pair_mask, fea_pairs):
+
+        fea_j, fea_m, fea_j_global, fea_m_global = self.feature_exact(
+            fea_j, op_mask, candidate, fea_m, mch_mask, comp_idx
+        )
+
+        sz_b, M, _, J = comp_idx.size()
+        d = fea_j.size(-1)
+
+        candidate_idx = candidate.unsqueeze(-1).repeat(1, 1, d).long()
+        Fea_j_JC = torch.gather(fea_j, 1, candidate_idx)
+
+        Fea_j_JC_serialized = Fea_j_JC.unsqueeze(2).repeat(1, 1, M, 1).reshape(sz_b, M * J, d)
+        Fea_m_serialized = fea_m.unsqueeze(1).repeat(1, J, 1, 1).reshape(sz_b, M * J, d)
+
+        Fea_Gj_input = fea_j_global.unsqueeze(1).expand_as(Fea_j_JC_serialized)
+        Fea_Gm_input = fea_m_global.unsqueeze(1).expand_as(Fea_j_JC_serialized)
+
+        fea_pairs = fea_pairs.reshape(sz_b, -1, self.pair_input_dim)
+
+        candidate_feature = torch.cat((
+            Fea_j_JC_serialized,
+            Fea_m_serialized,
+            Fea_Gj_input,
+            Fea_Gm_input,
+            fea_pairs
+        ), dim=-1)
+
+
+        candidate_scores = self.actor(candidate_feature).squeeze(-1)
+
+        # candidate_scores[dynamic_pair_mask.reshape(sz_b, -1)] = float('-inf')
+        candidate_scores = torch.where(
+            dynamic_pair_mask.reshape(sz_b, -1),
+            torch.tensor(float('-inf'), device=candidate_scores.device),
+            candidate_scores
+        )
+
+        pi = F.softmax(candidate_scores, dim=1)
+
+        global_feature = torch.cat((fea_j_global, fea_m_global), dim=-1)
+        v = self.critic(global_feature)
+
+        return pi, v
+    
+
+
+#  SPM-PLAN
+class SPM_AttL(nn.Module):
+    def __init__(self, config):
+        """
+            The implementation of the proposed learning framework for fjsp
+        :param config: a package of parameters
+        """
+        super(SPM_AttL, self).__init__()
+        device = torch.device(config.device)
+
+        # pair features input dim with fixed value
+        self.pair_input_dim = 8
+        self.SAA_attention_dim = config.SAA_attention_dim
+        self.embedding_output_dim = config.layer_fea_output_dim[-1]
+
+        self.feature_exact = AttnLiquidFE(config).to(device)
+        self.actor = Actor(
+            config.num_mlp_layers_actor,
+            4 * self.embedding_output_dim
+            + self.pair_input_dim
+            + config.SAA_attention_dim,
+            config.hidden_dim_actor,
+            1,
+        ).to(device)
+        self.critic = Critic(
+            config.num_mlp_layers_critic,
+            2 * self.embedding_output_dim,
+            config.hidden_dim_critic,
+            1,
+        ).to(device)
+
+        self.fea_j_linear = nn.Linear(10, config.SAA_attention_dim)
+        self.fea_m_linear = nn.Linear(8, config.SAA_attention_dim)
+
+        self.fea_j_embedder = nn.Sequential(
+            ScenarioProcessingModuleWithoutAggregation(
+                dim_in=config.SAA_attention_dim,
+                dim_out=config.SAA_attention_dim,
+                num_heads=1,
+                num_inds=16,
+                ln=False,
+            )
+        )
+
+        self.fea_m_embedder = nn.Sequential(
+            ScenarioProcessingModuleWithoutAggregation(
+                dim_in=config.SAA_attention_dim,
+                dim_out=config.SAA_attention_dim,
+                num_heads=1,
+                num_inds=16,
+                ln=False,
+            )
+        )
+
+        self.fea_pair_embedder = nn.Sequential(
+            ScenarioProcessingModuleWithoutAggregation(
+                dim_in=config.SAA_attention_dim,
+                dim_out=config.SAA_attention_dim,
+                num_heads=1,
+                num_inds=16,
+                ln=False,
+            )
+        )
+        self.pair_linear = nn.Linear(8, config.SAA_attention_dim)
+
+    def forward(
+        self,
+        fea_j,
+        op_mask,
+        candidate,
+        fea_m,
+        mch_mask,
+        comp_idx,
+        dynamic_pair_mask,
+        fea_pairs,
+        num_samples,
+    ):
+        sz_b, num_samples, M, _, J = comp_idx.size()
+
+        fea_j_or = fea_j.clone()
+        fea_j = fea_j.view(-1, num_samples, fea_j.shape[-1])
+        fea_j = self.fea_j_linear(fea_j)
+        fea_j = torch.cat(
+            (
+                fea_j_or[:, 0, :, :],
+                self.fea_j_embedder(fea_j[:, 1:, :])
+                .reshape(sz_b, num_samples - 1, -1, fea_j.shape[-1])
+                .mean(dim=1),
+            ),
+            dim=-1,
+        )
+
+        fea_m_or = fea_m.clone()
+        fea_m = fea_m.view(-1, num_samples, fea_m.shape[-1])
+        fea_m = self.fea_m_linear(fea_m)
+        fea_m = torch.cat(
+            (
+                fea_m_or[:, 0, :, :],
+                self.fea_m_embedder(fea_m[:, 1:, :])
+                .reshape(sz_b, num_samples - 1, -1, fea_m.shape[-1])
+                .mean(dim=1),
+            ),
+            dim=-1,
+        )
+        op_mask = op_mask[:, 0, :, :]
+        candidate = candidate[:, 0, :]
+        mch_mask = mch_mask[:, 0, :, :]
+        comp_idx = comp_idx[:, 0, :, :, :]
+        fea_j, fea_m, fea_j_global, fea_m_global = self.feature_exact(
+            fea_j, op_mask, candidate, fea_m, mch_mask, comp_idx
+        )
+
+        d = fea_j.size(-1)
+        # collect the input of decision-making network
+        candidate_idx = candidate.unsqueeze(-1).repeat(1, 1, d)
+        candidate_idx = candidate_idx.type(torch.int64)
+
+        Fea_j_JC = torch.gather(fea_j, 1, candidate_idx)
+
+        Fea_j_JC_serialized = (
+            Fea_j_JC.unsqueeze(2).repeat(1, 1, M, 1).reshape(sz_b, M * J, d)
+        )
+        Fea_m_serialized = fea_m.unsqueeze(1).repeat(1, J, 1, 1).reshape(sz_b, M * J, d)
+
+        Fea_Gj_input = fea_j_global.unsqueeze(1).expand_as(Fea_j_JC_serialized)
+        Fea_Gm_input = fea_m_global.unsqueeze(1).expand_as(Fea_j_JC_serialized)
+
+        fea_pairs_or = fea_pairs[:, 0, :, :, :].view(sz_b, -1, self.pair_input_dim)
+        fea_pairs_pt = fea_pairs[:, :, :, :, :]
+        fea_pairs_pt = self.pair_linear(fea_pairs_pt)
+
+        fea_pairs_cat = torch.cat(
+            (
+                fea_pairs_or,
+                self.fea_pair_embedder(
+                    fea_pairs_pt.permute(0, 2, 3, 1, 4).flatten(0, 2)[:, 1:, :]
+                )
+                .mean(dim=1)
+                .view(sz_b, -1, self.SAA_attention_dim),
+            ),
+            dim=-1,
+        )
+
+        candidate_feature = torch.cat(
+            (
+                Fea_j_JC_serialized,
+                Fea_m_serialized,
+                Fea_Gj_input,
+                Fea_Gm_input,
+                fea_pairs_cat,
+            ),
+            dim=-1,
+        )
+
+        candidate_scores = self.actor(candidate_feature)
+        candidate_scores = candidate_scores.squeeze(-1)
+
+        dynamic_pair_mask = dynamic_pair_mask[:, 0, :, :]
+        # masking incompatible op-mch pairs
+        candidate_scores = torch.masked_fill(
+            candidate_scores, mask=dynamic_pair_mask.view(sz_b, -1), value=float("-inf")
+        )
+        pi = F.softmax(candidate_scores, dim=1)
+
+        global_feature = torch.cat((fea_j_global, fea_m_global), dim=-1)
+        v = self.critic(global_feature)
+        return pi, v

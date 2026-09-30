@@ -1,0 +1,1 @@
+[np.float64(481.53), np.float64(477.28), np.float64(486.95), np.float64(486.14)]

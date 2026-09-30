@@ -1,0 +1,1 @@
+model path: ./DANIEL_FJSP/trained_network/random/SD3/20x5+mix		training time: 167.99		 local time: 20260714_143638
