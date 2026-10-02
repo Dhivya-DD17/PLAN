@@ -1,4 +1,0 @@
-arm,makespan,ops_rescheduled,machine_reassignments,bytes_communicated,decision_latency,compute_time,makespan_delta_vs_baseline
-A_full_replan,520.0,46,25,3000,0.11,0.0003937000874429941,28.0
-B_scoped_replan,628.0,17,5,3000,0.11,0.00014469993766397238,136.0
-C_edge_assisted[escalated_scoped_replan],628.0,17,5,1060,0.0712,0.00013810000382363796,136.0
