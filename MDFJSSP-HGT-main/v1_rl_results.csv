@@ -1,4 +1,0 @@
-arm,avg_makespan,forced_fallbacks,breakdowns_seen
-A_centralized_zero_delay,259.5,0,500
-B_centralized_delayed_delay3,259.79998779296875,105,500
-C_edge_assisted_delay3,259.5,0,500
