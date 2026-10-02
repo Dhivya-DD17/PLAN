@@ -1,4 +1,0 @@
-arm,makespan_mean,makespan_std,latency_mean,bytes_mean,ops_resched_mean,reassign_mean,compute_mean
-A_centralized_zero_delay,259.5,30.89093780517578,0.806,37800.0,0.0,0.0,6.094444600000088
-B_centralized_delayed_delay3,259.79998779296875,30.96708106994629,3.31576,140288.0,10.5,0.5,7.565287900000158
-C_edge_assisted_delay3,259.5,30.89093780517578,1.542608,51630.4,0.0,0.0,7.7132248999998865
