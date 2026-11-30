@@ -17,7 +17,7 @@ gymnasium 0.28.1
 ## Note: "policy/PLAN.py" includes the PLAN representation learning for this problem.
 
 ### Dataset:
-This folder contains dataset for the case p=0.4, sigma=1, mu=0.0001. For complete datasets from other instances kindly refer their official github (from the link provided at the top) or generate using `gen_instance.py`
+This folder contains dataset for the case p=0.3, sigma=1, mu=0.0001. For complete datasets from other instances kindly refer their official github (from the link provided at the top) or generate using `gen_instance.py`
 
 # Quick start
 You can quickly start training by running the `run.py` script by running the following command.
