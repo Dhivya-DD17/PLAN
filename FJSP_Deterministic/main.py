@@ -14,7 +14,7 @@ import csv
 
 def main():
 
-    k=1
+    k=5
     g_makespan=np.zeros(k)
     g_time=np.zeros(k)
     s_makespan=np.zeros(k)
