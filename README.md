@@ -12,9 +12,9 @@ Deep reinforcement learning (DRL) approaches for flexible job shop scheduling (F
 
 ## Code Implementation
 We have implemented 3 cases of scheduling and their detailed implementation steps are given in the respective README.md inside each folders:
-* FJSP-Deterministic
+* FJSP_Deterministic
 * FJSP-Stochastic
-* FJSP-MFD
+* MDFJSSP-HGT-main 
 
 ## Citation
 
